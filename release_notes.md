@@ -1,5 +1,9 @@
 # Release Notes
 
+### 🆕 What's New in 0.11.3
+
+* **Fixed: sync could wipe custom colors/quickies/custom commands on every other machine** — if a machine's own local settings ever came back empty between syncs (a corrupted settings.json, a partial profile restore, ...) while the shared archive still had the real data, sync treated that emptiness as "user deleted everything" and pushed it out to the shared file, wiping it for every other machine too. Sync now recognizes this pattern (local suddenly empty, nothing else actually changed it) and pulls the shared copy back down instead of overwriting it.
+
 ### 🆕 What's New in 0.11.2
 
 A big pass on the SFTP file browser: multi-file transfers, a visible queue, and much smarter handling of files/folders that already exist on the download side:

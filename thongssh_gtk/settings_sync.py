@@ -298,13 +298,41 @@ def merge_list(base_list, local_list, remote_list, key_fn, remote_wins):
                 result.append(remote_item if remote_wins else local_item)  # conflict
         elif in_local and not in_remote:
             if in_base:
-                continue  # deleted remotely -> drop locally too
+                # deleted remotely -> drop locally too. Logged because
+                # this is the exact mechanism behind a real reported data
+                # loss (see merge_children's identical branch) — silent
+                # otherwise, with nothing in the UI to show an item ever
+                # existed this pass.
+                logging.warning(f"Sync: dropping locally-present item {key!r} — "
+                                 "treated as deleted on the remote side.")
+                continue
             result.append(local_map[key])  # new local-only item
         elif in_remote and not in_local:
             if in_base:
                 continue  # deleted locally -> stays dropped, don't resurrect
             result.append(remote_map[key])  # new remote-only item, pulled in
     return result
+
+
+def _suspected_local_wipe(base_value, local_value, remote_value):
+    """True when local looks like it reset to empty/falsy since the last
+    sync (settings.json corruption, a migration bug, a partial profile
+    restore onto what's meant to be a fresh install, ...) while the shared
+    archive still has the real content — a real reported bug: a fresh
+    install's custom color scheme and quickies list came back empty, and
+    the normal "local changed, so push that everywhere" merge rule
+    (merge_scalar's "only local changed" branch / merge_list's "deleted
+    locally, drop it there too" branch) faithfully propagated that
+    emptiness to the shared file and from there to every other machine.
+    Deliberately only fires when remote still agrees with base — a
+    genuine edit from another machine always wins normally, this only
+    guards the "nothing else touched it, but local suddenly has nothing"
+    case where a real mass-delete and a local reset bug are otherwise
+    indistinguishable, and refusing to trust local's emptiness is the
+    safer default."""
+    if base_value is _MISSING or not base_value:
+        return False
+    return not local_value and remote_value == base_value
 
 
 def _node_key(node):
@@ -370,7 +398,19 @@ def merge_children(base_children, local_children, remote_children, remote_wins):
                 result.append({"type": "host", "config": merged_cfg})
         elif in_local and not in_remote:
             if in_base:
-                continue  # deleted remotely
+                # Logged — this is the exact mechanism that silently
+                # dropped a user's freshly-added hosts (reported and
+                # reproduced): a host/group this machine's own base
+                # remembers syncing before, now missing from a remote
+                # payload that may itself be stale (e.g. another
+                # machine's periodic auto-sync wrote back a copy that
+                # hadn't caught up with this machine's own latest write
+                # yet, over a cloud-synced folder like Google Drive/
+                # Dropbox). Without this line there was nothing in the
+                # UI or logs to show an item ever existed this pass.
+                logging.warning(f"Sync: dropping locally-present {key!r} — "
+                                 "treated as deleted on the remote side.")
+                continue
             result.append(local_map[key])
         elif in_remote and not in_local:
             if in_base:
@@ -573,6 +613,19 @@ def perform_sync(settings_manager, config_data, confirmed_sync_id=None, confirme
         settings_manager.save()
         return SyncResult(False, error=hash_error)
 
+    # Captured now, re-checked right before this pass writes anything (see
+    # the "optimistic concurrency" guard below) — if the shared file's own
+    # stored hash has changed by then, some OTHER writer (another machine's
+    # sync, running independently of anything this pass does — the
+    # periodic auto-sync timer fires on its own schedule on every machine
+    # that has the app open, whether or not its user touches anything)
+    # wrote to it in between. Proceeding anyway would mean blindly
+    # overwriting that write with a merge computed against data that's no
+    # longer current, which can silently resurrect-then-drop or outright
+    # drop items that write just added — the same shape of bug reported
+    # and reproduced via a leftover Google-Drive " 2.json" conflict copy.
+    read_time_hash = remote_payload.get("hash") if remote_payload else None
+
     # Same reasoning as the directory check above, one level down: the
     # folder itself can exist (a FUSE/rclone mount point that's always
     # there, mounted or not) while the sync file inside it is only present
@@ -676,12 +729,20 @@ def perform_sync(settings_manager, config_data, confirmed_sync_id=None, confirme
             base_q = base_snapshot.get("quickies") or {}
             local_q = _gather_quickies(settings_manager)
             remote_q = remote_payload.get("quickies") or {}
+            if _suspected_local_wipe(base_q.get("items"), local_q["items"], remote_q.get("items")):
+                logging.warning("Sync: local quickies list looks like it was unexpectedly "
+                                 "emptied (settings reset/corruption?) while the shared archive "
+                                 "still has real items — pulling the shared copy back down "
+                                 "instead of pushing the empty list out to it.")
+                merged_items = remote_q.get("items") or []
+            else:
+                merged_items = merge_list(base_q.get("items"), local_q["items"], remote_q.get("items"), lambda i: i.get("name"), remote_wins)
             merged_q = {
                 "enabled": merge_scalar(base_q.get("enabled", _MISSING), local_q["enabled"], remote_q.get("enabled"), remote_wins),
                 "position": merge_scalar(base_q.get("position", _MISSING), local_q["position"], remote_q.get("position"), remote_wins),
                 "search_position": merge_scalar(base_q.get("search_position", _MISSING), local_q["search_position"], remote_q.get("search_position"), remote_wins),
                 "show_command_preview": merge_scalar(base_q.get("show_command_preview", _MISSING), local_q["show_command_preview"], remote_q.get("show_command_preview"), remote_wins),
-                "items": merge_list(base_q.get("items"), local_q["items"], remote_q.get("items"), lambda i: i.get("name"), remote_wins),
+                "items": merged_items,
             }
             if merged_q != local_q:
                 changed.add("quickies")
@@ -697,7 +758,14 @@ def perform_sync(settings_manager, config_data, confirmed_sync_id=None, confirme
             base_uc = base_snapshot.get("user_commands") or []
             local_uc = settings_manager.get("user_commands") or []
             remote_uc = remote_payload.get("user_commands") or []
-            merged_uc = merge_list(base_uc, local_uc, remote_uc, lambda i: i.get("name"), remote_wins)
+            if _suspected_local_wipe(base_uc, local_uc, remote_uc):
+                logging.warning("Sync: local custom commands list looks like it was unexpectedly "
+                                 "emptied (settings reset/corruption?) while the shared archive "
+                                 "still has real items — pulling the shared copy back down "
+                                 "instead of pushing the empty list out to it.")
+                merged_uc = remote_uc
+            else:
+                merged_uc = merge_list(base_uc, local_uc, remote_uc, lambda i: i.get("name"), remote_wins)
             if merged_uc != local_uc:
                 changed.add("user_commands")
                 settings_manager.set("user_commands", merged_uc)
@@ -743,10 +811,18 @@ def perform_sync(settings_manager, config_data, confirmed_sync_id=None, confirme
                 k: merge_scalar(base_t.get(k, _MISSING), local_t[k], remote_t.get(k), remote_wins)
                 for k in TERMINAL_SETTINGS_KEYS
             }
-            merged_t["custom_color_scheme"] = merge_scalar(
-                base_t.get("custom_color_scheme", _MISSING), local_t["custom_color_scheme"],
-                remote_t.get("custom_color_scheme"), remote_wins,
-            )
+            base_color = base_t.get("custom_color_scheme", _MISSING)
+            remote_color = remote_t.get("custom_color_scheme")
+            if _suspected_local_wipe(base_color, local_t["custom_color_scheme"], remote_color):
+                logging.warning("Sync: local custom terminal color scheme looks like it was "
+                                 "unexpectedly cleared (settings reset/corruption?) while the "
+                                 "shared archive still has a real one — pulling the shared copy "
+                                 "back down instead of pushing the empty value out to it.")
+                merged_t["custom_color_scheme"] = remote_color
+            else:
+                merged_t["custom_color_scheme"] = merge_scalar(
+                    base_color, local_t["custom_color_scheme"], remote_color, remote_wins,
+                )
             if merged_t != local_t:
                 changed.add("terminal")
                 for k in TERMINAL_SETTINGS_KEYS:
@@ -762,6 +838,23 @@ def perform_sync(settings_manager, config_data, confirmed_sync_id=None, confirme
             ai_changed, new_known_ids = _sync_ai_chats(shared_dir, state.get("ai_chat_ids") or [])
             if ai_changed:
                 changed.add("ai_chats")
+
+        # Optimistic-concurrency re-check (see read_time_hash above): abort
+        # without writing ANYTHING — not hosts.json, not settings.json, not
+        # the shared file — if another writer touched the shared file since
+        # this pass read it. Nothing local is lost by bailing out here: the
+        # merge this pass computed is simply discarded, and the next sync
+        # (automatic or manual) starts over against whatever the file
+        # actually looks like by then.
+        current_remote = _load_json(sync_file, default=None) if sync_file.exists() else None
+        current_hash = (current_remote or {}).get("hash") if current_remote else None
+        if current_hash != read_time_hash:
+            msg = _("Sync file changed on disk while this pass was computing its merge "
+                     "(likely another machine syncing at the same moment) — skipped this "
+                     "pass instead of overwriting it. Just sync again.")
+            settings_manager.set("sync.last_sync_error", msg)
+            settings_manager.save()
+            return SyncResult(False, error=msg)
 
         if "hosts" in changed:
             hosts_config.save_config(new_config_data)
